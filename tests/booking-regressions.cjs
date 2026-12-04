@@ -125,9 +125,9 @@ async function main(mainOptions = {}) {
             if(url.includes('promo'))return {ok:true,status:200,json:async()=>options.promo ?? ({valid:true,appliesTo:'both',discountType:'percentage',discountValue:20})};
             throw new Error(`Unmocked fixture request ${url}`);
         };
-        const lm=loader({react:h.api,'next/navigation':route,[path.join(source,widget?'lib/config.tsx':'lib/siteConfig.ts')]:{...configModule,siteConfig:effectiveConfig,hasConfiguredPricing:()=>effectiveConfig.pricingConfigured,useConfig:()=>effectiveConfig},[path.join(source,widget?'components/VolumeEstimator.tsx':'components/booking/VolumeEstimator.tsx')]:{VolumeEstimator:()=>null},'@stripe/stripe-js':{loadStripe:deny},...(options.card ? {[path.join(source,'lib/booking/useBookingCard.ts')]:{useBookingCard:(key,active)=>{options.card.active?.(active);return options.card;}}} : {})}, {window:{history,location:{reload:()=>calls.push({reload:true})},gtag:(command,event,params)=>calls.push({event,params}),addEventListener:(e,fn)=>events[e]=fn,removeEventListener:()=>{}},sessionStorage:storage,localStorage:{getItem:()=>{throw new Error('Origin-wide lead read');},setItem:()=>{throw new Error('Origin-wide lead write');}},fetch:respond,...(options.fastTimers ? {setTimeout:fn=>{Promise.resolve().then(fn);return 0;},clearTimeout:()=>{}} : {})});
+        const lm=loader({react:h.api,'next/navigation':route,[path.join(source,widget?'lib/config.tsx':'lib/siteConfig.ts')]:{...configModule,siteConfig:effectiveConfig,hasConfiguredPricing:()=>effectiveConfig.pricingConfigured,useConfig:()=>effectiveConfig},[path.join(source,widget?'components/VolumeEstimator.tsx':'components/booking/VolumeEstimator.tsx')]:{VolumeEstimator:()=>null},'@stripe/stripe-js':{loadStripe:deny},...(options.card ? {[path.join(source,'lib/booking/useBookingCard.ts')]:{useBookingCard:(key,active)=>{options.card.active?.(active);return options.card;}}} : {})}, {window:{history,location:{reload:()=>calls.push({reload:true}),...(options.origin?{origin:options.origin}:{}),...(options.pathname?{pathname:options.pathname}:{})},gtag:(command,event,params)=>calls.push({event,params}),addEventListener:(e,fn)=>events[e]=fn,removeEventListener:()=>{}},sessionStorage:storage,localStorage:{getItem:()=>{throw new Error('Origin-wide lead read');},setItem:()=>{throw new Error('Origin-wide lead write');}},fetch:respond,...(options.fastTimers ? {setTimeout:fn=>{Promise.resolve().then(fn);return 0;},clearTimeout:()=>{}} : {})});
         const Wizard=lm.load(path.join(source,'components/BookingWizard.tsx')).default;
-        h.mount(()=>Wizard({onComplete:data=>completion=data}));
+        h.mount(()=>Wizard({onComplete:data=>completion=data,...(options.props||{})}));
         return {h,calls,events,history,storage,get completion(){return completion;}};
     }
     if (mainOptions.harness) return {wizardFixture,defaultSaved,button,loader,source,config,hooks,memory,text,nodes,widget};
@@ -304,6 +304,41 @@ async function main(mainOptions = {}) {
         const markup=renderToStaticMarkup(React.createElement(show,{config}));
         for(const value of ['Household Junk','About a week','has not received an acknowledgement','Call to review'])assert.ok(markup.includes(value),value);
         assert.ok(!markup.includes('junk removal is scheduled'));
+
+        // Optional unticked SMS consent + google_maps attribution + canonical consentUrl + GA4 events.
+        const attr={utm_source:'google',utm_medium:'organic',utm_campaign:'gbp_schedule',utm_content:'schedule_button',landing_path:'/book/acme'};
+        const unticked=wizardFixture({...defaultSaved,step:0,leadCaptured:false,leadId:null},{origin:'https://www.scaleyourjunk.com',pathname:'/book/acme',props:{bookingSource:'google_maps',attribution:attr,standalone:true}});
+        await unticked.h.flush();
+        assert.equal(unticked.calls.filter(c=>c.event==='booking_started').length,1);
+        button(unticked.h.tree,'Get My Free Quote').props.onClick();await unticked.h.flush();
+        const untickedCapture=unticked.calls.find(c=>c.body?.intent==='capture')?.body;
+        assert.ok(untickedCapture);assert.equal(untickedCapture.source,'google_maps');assert.equal(untickedCapture.smsOptIn,false);
+        assert.equal(untickedCapture.consentText,undefined);assert.equal(untickedCapture.consentUrl,undefined);
+        assert.deepEqual(untickedCapture.metadata.attribution,attr);
+        assert.equal(unticked.calls.filter(c=>c.event==='lead_captured').length,1);
+        unticked.h.unmount();
+
+        const ticked=wizardFixture({...defaultSaved,step:0,leadCaptured:false,leadId:null},{origin:'https://www.scaleyourjunk.com',pathname:'/book/acme',props:{bookingSource:'google_maps',attribution:attr,standalone:true}});
+        await ticked.h.flush();
+        const smsBox=nodes(ticked.h.tree).find(n=>n.type==='input'&&n.props.id?.endsWith('-sms-consent'));
+        assert.ok(smsBox);assert.equal(smsBox.props.checked,false);
+        smsBox.props.onChange({target:{checked:true}});await ticked.h.flush();
+        button(ticked.h.tree,'Get My Free Quote').props.onClick();await ticked.h.flush();
+        const tickedCapture=ticked.calls.find(c=>c.body?.intent==='capture')?.body;
+        assert.ok(tickedCapture);assert.equal(tickedCapture.smsOptIn,true);
+        assert.match(tickedCapture.consentText,/^Text me about my quote and booking\./);
+        assert.equal(tickedCapture.consentUrl,'https://www.scaleyourjunk.com/book/acme');
+        ticked.h.unmount();
+
+        const completedFlow=wizardFixture({...defaultSaved,step:6,smsOptIn:true},{origin:'https://www.scaleyourjunk.com',pathname:'/book/acme',props:{bookingSource:'google_maps',attribution:attr,standalone:true}});
+        await completedFlow.h.flush();
+        button(completedFlow.h.tree,'Confirm & Book').props.onClick();await completedFlow.h.flush();
+        const submitPost=completedFlow.calls.find(c=>c.body?.type==='booking')?.body;
+        assert.ok(submitPost);assert.equal(submitPost.source,'google_maps');assert.equal(submitPost.smsOptIn,true);
+        assert.equal(submitPost.consentUrl,'https://www.scaleyourjunk.com/book/acme');
+        assert.deepEqual(submitPost.metadata.attribution,attr);
+        assert.equal(completedFlow.calls.filter(c=>c.event==='booking_completed').length,1);
+        completedFlow.h.unmount();
     } else {
         const contactHooks=hooks(), fieldValues={fname:'',lname:'',phone:''};let sent=0,focused='';
         const Contact=loader({react:contactHooks.api}, {FormData:class{get(key){return fieldValues[key]||'';}},HTMLElement:class{},fetch:async()=>{sent++;return {ok:false,status:400,json:async()=>({error:'name and phone are required'})};}}).load(path.join(source,'components/redesign/ContactForm.tsx')).default;

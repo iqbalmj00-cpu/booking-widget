@@ -1,5 +1,6 @@
 import { readRentalTerms, rentalDaysForSelection, rentalTermsLines, rentalQuoteBase, rentalQuoteSubtotal, rentalMoney, rentalInclusionLines } from "../lib/rentalPricing";
-import { canReviseCapture, readWizardDraft, restoreIntent, saveIntent, hasAttempts, canResume, freezeAttempts, resumeIntent, reopenTurnedAwayRental, intentOutcomes, resolvedOutcome, readOutcome, acceptedPriceLabel, refreshRentalApproval, STORAGE_MESSAGE, type ServiceLeg, type BookingEnvelope, type BookingOutcome } from "../lib/bookingIntent";
+import { canReviseCapture, readWizardDraft, restoreIntent, saveIntent, hasAttempts, canResume, freezeAttempts, resumeIntent, reopenTurnedAwayRental, intentOutcomes, resolvedOutcome, readOutcome, acceptedPriceLabel, refreshRentalApproval, smsConsentText, setSmsConsent, STORAGE_MESSAGE, type ServiceLeg, type BookingEnvelope, type BookingOutcome } from "../lib/bookingIntent";
+import { canonicalConsentUrl, trackWidgetEvent, type BookingAttribution } from "../lib/attribution";
 import type { RentalPaymentCommand, RentalPaymentRecovery } from "../lib/bookingRentalPayment";
 import { parseBookingConfirmation } from "../lib/bookingConfirmation";
 import RentalBasePaymentPanel from "./booking/RentalBasePaymentPanel";
@@ -148,7 +149,7 @@ function Calendar({ selected, onSelect, isDisabled }: { selected: Date | null; o
                 {Array.from({ length: daysInMonth }, (_, i) => i + 1).map(day => (
                     <button key={day} onClick={() => !isUnavailable(day) && onSelect(new Date(viewYear, viewMonth, day))}
                         style={{
-                            width: 38, height: 38, borderRadius: "50%", border: "none", fontSize: 14, fontWeight: 600, cursor: isUnavailable(day) ? "default" : "pointer",
+                            width: "min(38px, 100%)", height: 38, borderRadius: "50%", border: "none", fontSize: 14, fontWeight: 600, cursor: isUnavailable(day) ? "default" : "pointer",
                             background: isSame(selected, day) ? "var(--brand)" : isUnavailable(day) ? "repeating-linear-gradient(45deg, transparent, transparent 3px, rgba(203,213,225,0.3) 3px, rgba(203,213,225,0.3) 6px)" : "transparent",
                             color: isSame(selected, day) ? "#fff" : isUnavailable(day) ? "#CBD5E1" : "var(--foreground)",
                             transition: "all 0.15s", margin: "0 auto", fontFamily: "inherit",
@@ -178,10 +179,14 @@ export default function BookingWizard({
     onComplete,
     initialPromo,
     bookingSource = "WIDGET",
+    attribution = null,
+    standalone = false,
 }: {
     onComplete?: (data: BookingCompleteData) => void;
     initialPromo?: string;
     bookingSource?: string;
+    attribution?: BookingAttribution | null;
+    standalone?: boolean;
 }) {
     const config = useConfig();
     const hasStripe = !!config.stripePublishableKey;
@@ -253,6 +258,8 @@ export default function BookingWizard({
 
     /* ── Terms state ── */
     const [termsAccepted, setTermsAccepted] = useState(saved?.termsAccepted ?? false);
+    /* ── SMS consent (optional, off until the visitor ticks it) ── */
+    const [smsOptIn, setSmsOptIn] = useState(saved?.smsOptIn === true);
 
     /* ── Dumpster rental state ── */
     const [serviceType, setServiceType] = useState<ServiceType | null>(allowedService(saved?.serviceType, mode));
@@ -317,14 +324,14 @@ export default function BookingWizard({
             selectedDate: selectedDate ? calendarDate(selectedDate) : null,
             leadId: intent.leadId, intent,
             selectedTime, contact, distanceSurcharge, distanceMiles, addressZip, leadCaptured,
-            termsAccepted, serviceType, containerSize, debrisType,
+            termsAccepted, smsOptIn, serviceType, containerSize, debrisType,
             rentalDuration, promoCode, promoInputOpen, promoInputValue, paymentPreference,
             addressConfirmed, addressVerified,
         };
         try { sessionStorage.setItem(storageKey, JSON.stringify(data)); } catch {}
     }, [step, tierIndex, edgeCases, volume, location,
         selectedDate, selectedTime, contact, distanceSurcharge, distanceMiles, addressZip, leadCaptured,
-        termsAccepted, serviceType, containerSize, debrisType,
+        termsAccepted, smsOptIn, serviceType, containerSize, debrisType,
         rentalDuration, promoCode, promoInputOpen, promoInputValue, paymentPreference,
         addressConfirmed, addressVerified, intent, storageKey]);
 
@@ -476,14 +483,26 @@ export default function BookingWizard({
     // depth the last one was scrolled to — often the footer. Line the wizard
     // top up under the sticky site header after hydration and on every step change.
     const wizardTopRef = useRef<HTMLDivElement>(null);
+    const prevStepRef = useRef<number | null>(null);
     useEffect(() => {
-        if (!hydrated) return;
+        if (!hydrated || typeof window === "undefined" || typeof window.scrollTo !== "function") return;
+        const prevStep = prevStepRef.current;
+        prevStepRef.current = currentStep;
+        if (standalone) {
+            // Preserve the standalone branded header on initial mount; scroll cleanly
+            // to the top of the card on every step transition (forward or back).
+            if (prevStep === null || prevStep === currentStep) return;
+            const prefersReduced = typeof window.matchMedia === "function"
+                && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+            window.scrollTo({ top: 0, behavior: prefersReduced ? "instant" : "smooth" });
+            return;
+        }
         const top = wizardTopRef.current?.getBoundingClientRect().top;
         if (top === undefined) return;
-        const header = document.querySelector("header");
-        const headerHeight = header && ["sticky", "fixed"].includes(getComputedStyle(header).position) ? header.getBoundingClientRect().height : 0;
-        window.scrollTo({ top: window.scrollY + top - headerHeight, behavior: "instant" });
-    }, [currentStep, hydrated]);
+        const header = typeof document !== "undefined" ? document.querySelector("header") : null;
+        const headerHeight = header && typeof getComputedStyle === "function" && ["sticky", "fixed"].includes(getComputedStyle(header).position) ? header.getBoundingClientRect().height : 0;
+        window.scrollTo({ top: Math.max(0, window.scrollY + top - headerHeight), behavior: "instant" });
+    }, [currentStep, hydrated, standalone]);
     // Back/Forward between steps would otherwise have the browser restore the
     // old scroll depth a moment later and undo the alignment above.
     useEffect(() => {
@@ -491,6 +510,17 @@ export default function BookingWizard({
         window.history.scrollRestoration = "manual";
         return () => { window.history.scrollRestoration = previous; };
     }, []);
+    // Optional GA4 funnel entry event (fires once per fresh mount; no PII).
+    const startedTrackedRef = useRef(false);
+    useEffect(() => {
+        if (!hydrated || startedTrackedRef.current || hasAttempts(intent) || intent.blocked) return;
+        startedTrackedRef.current = true;
+        trackWidgetEvent("booking_started", {
+            booking_source: bookingSource,
+            standalone,
+            ...(attribution?.utm_campaign ? { utm_campaign: attribution.utm_campaign } : {}),
+        });
+    }, [hydrated, intent, bookingSource, standalone, attribution]);
 
     const toggleEdge = (id: string) =>
         setEdgeCases(prev => {
@@ -580,8 +610,29 @@ export default function BookingWizard({
      * dropped and the crew turns up at the building with no unit. */
     const serviceAddress = composeAddress(contact.address, contact.addressUnit);
 
-    /* ── SMS consent text (shown verbatim to the customer) ─────────── */
-    const SMS_CONSENT_TEXT = "By proceeding to the next step you agree to marketing and booking related SMS and Email communications.";
+    /* ── SMS consent text (the checkbox label, sent only when it is ticked) ── */
+    const SMS_CONSENT_LABEL = smsConsentText(config.companyName);
+    const consentText = smsOptIn ? SMS_CONSENT_LABEL : null;
+    const consentUrl = canonicalConsentUrl(
+        typeof window !== "undefined" ? window.location?.origin : undefined,
+        typeof window !== "undefined" ? window.location?.pathname : undefined,
+    );
+
+    const handleContinue = () => {
+        if (currentPhase === "load_estimate") {
+            const minPrice = !isOnSiteEstimate && tierData ? displaySameDayTotal(roundTo5(tierData.min + totalAdj)) : undefined;
+            const maxPrice = !isOnSiteEstimate && tierData ? displaySameDayTotal(roundTo5(tierData.max + totalAdj)) : undefined;
+            trackWidgetEvent("load_estimated", {
+                booking_source: bookingSource,
+                standalone,
+                load_tier: LOAD_TIERS[tierIndex].volumeId,
+                is_on_site_estimate: isOnSiteEstimate,
+                ...(minPrice !== undefined ? { quote_min: minPrice } : {}),
+                ...(maxPrice !== undefined ? { quote_max: maxPrice } : {}),
+            });
+        }
+        goNext();
+    };
 
     /* ── Capture lead on Step 0 completion ─────────────────────────── */
     const captureLead = useCallback(async () => {
@@ -599,15 +650,16 @@ export default function BookingWizard({
                 address: serviceAddress,
                 description: contact.notes || "Widget booking started",
                 source: bookingSource,
-                smsOptIn: true,
-                consentText: SMS_CONSENT_TEXT,
                 metadata: {
                     customerType: contact.customerType,
                     ...(contact.addressUnit ? { addressUnit: contact.addressUnit } : {}),
                     ...(addressVerified ? {} : { addressVerified: false }),
+                    ...(attribution ? { attribution } : {}),
                 },
 
             };
+            // A reused capture keeps its contact fields, but consent is what the box says now.
+            setSmsConsent(intent.capture, consentText, consentUrl);
             // Persist uncertainty before sending, so reload cannot reuse an old refusal to edit an in-flight request.
             intent.captureAcknowledgement = readOutcome({ status: 0, data: null }, "junk");
             if (!persistIntent()) throw new Error(STORAGE_MESSAGE);
@@ -619,13 +671,18 @@ export default function BookingWizard({
             if (data.leadId) rememberLead(data.leadId);
             if (data.customerId) setStoredCustomerId(data.customerId);
             setLeadCaptured(true);
+            trackWidgetEvent("lead_captured", {
+                booking_source: bookingSource,
+                standalone,
+                ...(attribution?.utm_campaign ? { utm_campaign: attribution.utm_campaign } : {}),
+            });
             goNext();
         } catch (err: unknown) {
             setError(err instanceof Error ? err.message : "Something went wrong. Please try again.");
         } finally {
             setSubmitting(false);
         }
-    }, [contact, serviceAddress, addressVerified, leadCaptured, SMS_CONSENT_TEXT, goNext, apiOpts, bookingSource, intent, persistIntent, rememberLead]);
+    }, [contact, serviceAddress, addressVerified, leadCaptured, consentText, consentUrl, attribution, standalone, goNext, apiOpts, bookingSource, intent, persistIntent, rememberLead]);
 
     useEffect(() => {
         if (allowedService(serviceType, mode) !== serviceType) {
@@ -737,13 +794,14 @@ export default function BookingWizard({
                     name: contact.name, phone: contact.phone, email: contact.email, address: serviceAddress,
                     description, requestedDate: selectedDate ? calendarDate(selectedDate) : undefined,
                     value: isOnSiteEstimate ? undefined : (minPrice || undefined), notes: contact.notes || "",
-                    smsOptIn: true,
-                    consentText: SMS_CONSENT_TEXT,
+                    smsOptIn,
+                    ...(consentText ? { consentText, ...(consentUrl ? { consentUrl } : {}) } : {}),
                     metadata: {
                         serviceType: "junk_removal",
                         customerType: contact.customerType,
                         ...(contact.addressUnit ? { addressUnit: contact.addressUnit } : {}),
                         ...(addressVerified ? {} : { addressVerified: false }),
+                        ...(attribution ? { attribution } : {}),
                         timeSlot: selectedTime || "",
                         truckLoad: loadSize.truckLoad, quoteRange: quoteRangeStr,
                         ...(!isOnSiteEstimate && tierData ? { quoteMin: minPrice, quoteMax: maxPrice } : {}),
@@ -792,13 +850,14 @@ export default function BookingWizard({
                     name: contact.name, phone: contact.phone, email: contact.email, address: serviceAddress,
                     description, requestedDate: selectedDate ? calendarDate(selectedDate) : undefined,
                     notes: contact.notes || "",
-                    smsOptIn: true,
-                    consentText: SMS_CONSENT_TEXT,
+                    smsOptIn,
+                    ...(consentText ? { consentText, ...(consentUrl ? { consentUrl } : {}) } : {}),
                     metadata: {
                         serviceType: "dumpster_rental",
                         customerType: contact.customerType,
                         ...(contact.addressUnit ? { addressUnit: contact.addressUnit } : {}),
                         ...(addressVerified ? {} : { addressVerified: false }),
+                        ...(attribution ? { attribution } : {}),
                         containerSize: containerSize || "", debrisType: debrisType || "",
                         rentalDuration: rentalDuration || "",
                         timeSlot: selectedTime || "",
@@ -850,6 +909,15 @@ export default function BookingWizard({
                 else if (!Object.values(outcomes).some(a => a.customerId)) intent.cardIssue = "not_saved_pending_approval";
             }
             const fullyResolved = Object.values(intent.attempts).every(a => resolvedOutcome(a.acknowledgement));
+            if (fullyResolved && !intent.analyticsSent) {
+                intent.analyticsSent = true;
+                trackWidgetEvent("booking_completed", {
+                    booking_source: bookingSource,
+                    standalone,
+                    service_type: Object.keys(intent.attempts).length === 2 ? "both" : Object.keys(intent.attempts)[0] || "junk",
+                    ...(attribution?.utm_campaign ? { utm_campaign: attribution.utm_campaign } : {}),
+                });
+            }
             if (!persistIntent()) throw new Error("Keep this tab open. Your response could not be saved; please call us before booking again.");
             changedIntent();
             if (!fullyResolved) return;
@@ -963,16 +1031,16 @@ export default function BookingWizard({
     </div>;
 
     return (
-        <div ref={wizardTopRef} style={{ minHeight: "100vh", background: "var(--background)" }}>
+        <div ref={wizardTopRef} style={{ minHeight: standalone ? "auto" : "100dvh", background: "var(--background)" }}>
             {/* Progress bar */}
-            <div style={{ maxWidth: 720, margin: "0 auto", padding: "28px 20px 0", display: "flex", gap: 6 }}>
+            <div className="syj-wizard-progress">
                 {phases.map((_p: WizardPhase, i: number) => (
                     <div key={i} style={{ flex: 1, height: 4, borderRadius: 2, background: i <= step ? "var(--brand)" : "#E2E8F0", transition: "background 0.3s" }} />
                 ))}
             </div>
             {/* Promo banner */}
             {promoApplies && (
-                <div style={{ maxWidth: 720, margin: "8px auto 0", padding: "10px 20px", background: "linear-gradient(135deg, #059669, #10B981)", borderRadius: 10, display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+                <div style={{ maxWidth: 720, margin: "8px auto 0", padding: "10px 20px", background: "linear-gradient(135deg, #059669, #10B981)", borderRadius: 10, display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
                     <span style={{ color: "#fff", fontSize: 13, fontWeight: 600 }}>🎉 {promoResult.discountValue}{promoResult.discountType === "percentage" ? "%" : "$"} off applied!</span>
                     <button onClick={() => { setPromoCode(null); setPromoResult(null); setPromoInputValue(""); }} style={{ background: "rgba(255,255,255,0.2)", border: "none", borderRadius: 6, color: "#fff", fontSize: 11, padding: "4px 10px", cursor: "pointer", fontFamily: "inherit" }}>Remove</button>
                 </div>
@@ -982,7 +1050,7 @@ export default function BookingWizard({
                     <span style={{ color: "#991B1B", fontSize: 13, fontWeight: 600 }}>{promoResult.valid ? <>Code &ldquo;{promoCode}&rdquo; doesn&rsquo;t apply to this service.</> : <>Code &ldquo;{promoCode}&rdquo; is not valid{promoResult.reason === "expired" ? " (expired)" : promoResult.reason === "max_uses_reached" ? " (fully redeemed)" : ""}.</>}</span>
                 </div>
             )}
-            <div style={{ maxWidth: 720, margin: "0 auto", padding: "8px 20px 0", display: "flex", justifyContent: "space-between" }}>
+            <div className="syj-wizard-step-meta">
                 <span style={{ fontSize: 11, fontWeight: 600, color: "var(--brand)", textTransform: "uppercase", letterSpacing: "0.04em" }}>
                     Step {step + 1} of {phases.length}
                 </span>
@@ -992,7 +1060,7 @@ export default function BookingWizard({
             </div>
 
             {/* Content */}
-            <div key={step} className="fade-up" style={{ maxWidth: 920, margin: "0 auto", padding: "32px 20px 140px" }}>
+            <div key={step} className="fade-up syj-wizard-content" style={{ containerType: "inline-size" }}>
 
                 {/* ── CONTACT: Contact Info (Lead Capture) ────────────────────────── */}
                 {currentPhase === "contact" && (
@@ -1102,7 +1170,7 @@ export default function BookingWizard({
                                         <button key={type} onClick={() => setContact(c => ({ ...c, customerType: type }))}
                                             style={{
                                                 display: "flex", alignItems: "center", justifyContent: "center", gap: 8,
-                                                padding: "14px 16px", borderRadius: 12, cursor: "pointer", transition: "all 0.15s", fontFamily: "inherit",
+                                                padding: "14px 12px", minHeight: 48, minWidth: 0, borderRadius: 12, cursor: "pointer", transition: "all 0.15s", fontFamily: "inherit",
                                                 border: `2px solid ${contact.customerType === type ? "var(--brand)" : "var(--border, #E2E8F0)"}`,
                                                 background: contact.customerType === type ? "#FFF7ED" : "var(--card)",
                                                 color: contact.customerType === type ? "var(--brand)" : "var(--foreground)",
@@ -1120,11 +1188,22 @@ export default function BookingWizard({
                             </div>
                         </div>
 
-                        {/* SMS + Email Disclosure */}
-                        <div style={{ display: "flex", alignItems: "flex-start", gap: 12, padding: "14px 18px", borderRadius: 12, border: "1px solid var(--border, #E2E8F0)", background: "var(--card)", marginTop: 20 }}>
-                            <span style={{ fontSize: 13, color: "var(--muted)", lineHeight: 1.5 }}>
-                                {SMS_CONSENT_TEXT}
-                            </span>
+                        {/* SMS consent (optional — never part of canProceed) */}
+                        <div style={{ padding: "14px 16px", borderRadius: 12, border: `1px solid ${smsOptIn ? "var(--brand)" : "var(--border, #E2E8F0)"}`, background: "var(--card)", marginTop: 20 }}>
+                            <label style={{ display: "flex", alignItems: "flex-start", gap: 12, cursor: "pointer" }}>
+                                <input id={`${fieldId}-sms-consent`} type="checkbox" checked={smsOptIn} onChange={(e) => setSmsOptIn(e.target.checked)}
+                                    style={{ width: 20, height: 20, accentColor: "var(--brand)", flexShrink: 0, marginTop: 2 }} />
+                                <span style={{ fontSize: 13, color: "var(--foreground)", lineHeight: 1.5 }}>
+                                    {SMS_CONSENT_LABEL}
+                                </span>
+                            </label>
+                            {(config.termsUrl || config.privacyUrl) && (
+                                <p style={{ fontSize: 13, lineHeight: 1.5, margin: "8px 0 0 32px" }}>
+                                    {config.termsUrl && <a href={config.termsUrl} target="_blank" rel="noopener noreferrer" style={{ color: "var(--brand)", fontWeight: 600 }}>Terms of Service</a>}
+                                    {config.termsUrl && config.privacyUrl && " · "}
+                                    {config.privacyUrl && <a href={config.privacyUrl} target="_blank" rel="noopener noreferrer" style={{ color: "var(--brand)", fontWeight: 600 }}>Privacy Policy</a>}
+                                </p>
+                            )}
                         </div>
 
                         {error && (
@@ -1135,7 +1214,7 @@ export default function BookingWizard({
 
                         <button onClick={captureLead} disabled={!canProceed() || submitting}
                             style={{
-                                width: "100%", marginTop: 24, padding: 18, borderRadius: "var(--btn-radius)", border: "none",
+                                width: "100%", marginTop: 24, padding: 16, minHeight: 52, borderRadius: "var(--btn-radius)", border: "none",
                                 background: canProceed() && !submitting ? "linear-gradient(135deg, var(--brand), var(--brand-dark))" : "#E2E8F0",
                                 color: canProceed() && !submitting ? "#fff" : "#94A3B8",
                                 fontSize: 17, fontWeight: 700, cursor: canProceed() && !submitting ? "pointer" : "not-allowed",
@@ -1158,7 +1237,7 @@ export default function BookingWizard({
                             <h1 style={{ fontSize: 26, marginBottom: 8, color: "var(--foreground)" }}>What services do you need?</h1>
                             <p style={{ color: "var(--muted)", fontSize: 15 }}>Select one or both options below.</p>
                         </div>
-                        <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 16, maxWidth: 480, margin: "0 auto" }}>
+                        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 148px), 1fr))", gap: 12, maxWidth: 480, margin: "0 auto" }}>
                             {([{ id: "junk" as ServiceType, label: "Junk Removal", desc: "We send a crew to haul it all away", iconEl: <Truck size={36} color="var(--brand)" /> }, { id: "dumpster" as ServiceType, label: "Dumpster Rental", desc: "Container delivered to your location", iconEl: <Box size={36} color="var(--brand)" /> }]).map(opt => {
                                 const sel = serviceType === opt.id || serviceType === "both";
                                 return (
@@ -1192,7 +1271,7 @@ export default function BookingWizard({
                             <p style={{ fontSize: 14, color: "var(--muted)", margin: 0 }}>Choose a load size, then compare it with the examples.</p>
                         </div>
 
-                        <div style={{ margin: "0 12px" }}>
+                        <div className="syj-load-estimator-wrap">
                             <VolumeEstimator
                                 levels={LOAD_TIERS}
                                 value={tierIndex}
@@ -1202,8 +1281,8 @@ export default function BookingWizard({
                         </div>
 
                         {/* Guarantee badge */}
-                        <div style={{
-                            margin: "12px 12px 0", padding: "12px 16px",
+                        <div className="syj-load-section" style={{
+                            padding: "12px 16px",
                             background: "#f0fdf4", borderRadius: 12, border: "1px solid #bbf7d0",
                             display: "flex", alignItems: "center", gap: 10,
                         }}>
@@ -1219,7 +1298,7 @@ export default function BookingWizard({
 
                         {/* Access dropdown — hidden when "scattered everywhere" is checked */}
                         {!edgeCases.unknown && (
-                            <div style={{ margin: "12px 12px 0", padding: "18px 20px", background: "var(--card, #fff)", borderRadius: "var(--card-radius, 16px)", border: "1px solid var(--border, #e2e8f0)", boxShadow: "0 1px 4px rgba(0,0,0,0.03)" }}>
+                            <div className="syj-load-section" style={{ padding: "18px 20px", background: "var(--card, #fff)", borderRadius: "var(--card-radius, 16px)", border: "1px solid var(--border, #e2e8f0)", boxShadow: "0 1px 4px rgba(0,0,0,0.03)" }}>
                                 <label htmlFor="syj-access-select" style={{ display: "block", fontSize: 13, fontWeight: 600, color: "var(--foreground)", marginBottom: 4 }}>
                                     Where is the junk located?
                                 </label>
@@ -1249,7 +1328,7 @@ export default function BookingWizard({
                         )}
 
                         {/* Edge Cases */}
-                        <div style={{ margin: "12px 12px 0", padding: "18px 20px", background: "var(--card, #fff)", borderRadius: "var(--card-radius, 16px)", border: "1px solid var(--border, #e2e8f0)", boxShadow: "0 1px 4px rgba(0,0,0,0.03)" }}>
+                        <div className="syj-load-section" style={{ padding: "18px 20px", background: "var(--card, #fff)", borderRadius: "var(--card-radius, 16px)", border: "1px solid var(--border, #e2e8f0)", boxShadow: "0 1px 4px rgba(0,0,0,0.03)" }}>
                             <div style={{ fontSize: 13, fontWeight: 600, color: "var(--foreground)", marginBottom: 4 }}>Does your load include any of the following?</div>
                             <div style={{ fontSize: 12, color: "var(--muted)", marginBottom: 12 }}>These may require a custom quote.</div>
                             {EDGE_CASES.filter(ec => ec.id !== MULTI_LOAD_EDGE_CASE_ID).map((item, i) => (
@@ -1277,17 +1356,17 @@ export default function BookingWizard({
                         </div>
 
                         {/* Estimated Price — moved to the bottom so the customer fills in access + edge cases first */}
-                        <div style={{ margin: "12px 12px 0", padding: "20px 24px", background: "var(--card, #fff)", borderRadius: "var(--card-radius, 16px)", border: "1px solid var(--border, #e2e8f0)", boxShadow: "0 2px 8px rgba(0,0,0,0.04)" }}>
+                        <div className="syj-load-section" style={{ padding: "18px 20px", background: "var(--card, #fff)", borderRadius: "var(--card-radius, 16px)", border: "1px solid var(--border, #e2e8f0)", boxShadow: "0 2px 8px rgba(0,0,0,0.04)" }}>
                             {!tierData && !isOnSiteEstimate ? <p>Quote confirmed on site. No online price is available for this load.</p> : isOnSiteEstimate ? (
                                 <div style={{ padding: "14px 20px", background: "rgba(var(--foreground-rgb, 0,0,0),0.03)", borderRadius: 12, textAlign: "center" }}>
                                     <span style={{ fontFamily: "var(--heading-font)", fontSize: 15, fontWeight: 700, color: "var(--foreground)" }}>Free On-Site Estimate</span>
                                 </div>
                             ) : (
                                 <>
-                                    <div style={{ padding: "14px 20px", background: "linear-gradient(135deg, rgba(var(--brand-rgb, 249,115,22),0.06) 0%, rgba(var(--brand-rgb, 249,115,22),0.02) 100%)", borderRadius: 12, display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+                                    <div style={{ padding: "14px 16px", background: "linear-gradient(135deg, rgba(var(--brand-rgb, 249,115,22),0.06) 0%, rgba(var(--brand-rgb, 249,115,22),0.02) 100%)", borderRadius: 12, display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
                                         <span style={{ fontSize: 13, color: "var(--muted)", fontWeight: 500 }}>Estimated Range</span>
                                         {tierData && (
-                                            <span style={{ fontFamily: "var(--heading-font)", fontSize: 26, fontWeight: 800, color: "var(--foreground)", letterSpacing: -0.5 }}>
+                                            <span style={{ fontFamily: "var(--heading-font)", fontSize: "clamp(22px, 6vw, 26px)", fontWeight: 800, color: "var(--foreground)", letterSpacing: -0.5 }}>
                                                 ${displaySameDayTotal(roundTo5(tierData.min + totalAdj))} – ${displaySameDayTotal(roundTo5(tierData.max + totalAdj))}
                                             </span>
                                         )}
@@ -1404,7 +1483,7 @@ export default function BookingWizard({
                             <h1 style={{ fontSize: 26, marginBottom: 8, color: "var(--foreground)" }}>Pick a date &amp; time</h1>
                             <p style={{ color: "var(--muted)", fontSize: 15 }}>You can reschedule after booking if needed.</p>
                         </div>
-                        <div style={{ background: "var(--card)", borderRadius: 16, padding: 24, border: "1px solid var(--border, #E2E8F0)", marginBottom: 24 }}>
+                        <div style={{ background: "var(--card)", borderRadius: 16, padding: standalone ? "18px 14px" : 24, border: "1px solid var(--border, #E2E8F0)", marginBottom: 24 }}>
                             {error && <p role="alert" style={{ marginBottom: 12 }}>{error}</p>}
                             {slotsError && <p role="status" style={{ marginBottom: 12 }}>Live times could not be checked. These are standard request windows; availability still needs confirmation.</p>}
                             <Calendar selected={selectedDate} onSelect={(d) => { setSelectedDate(d); setSelectedTime(null); }} isDisabled={(d) => isDayClosed(d, config.businessHours)} />
@@ -1444,7 +1523,7 @@ export default function BookingWizard({
                                                     style={{
                                                         border: `2px solid ${isSelected ? "var(--brand)" : isFull ? "#E2E8F0" : "var(--border, #E2E8F0)"}`,
                                                         background: isSelected ? "#FFF7ED" : isFull ? "#F8FAFC" : "var(--card)",
-                                                        borderRadius: 12, padding: 16, textAlign: "center",
+                                                        borderRadius: 12, padding: "14px 10px", minHeight: 56, textAlign: "center",
                                                         cursor: isFull ? "not-allowed" : "pointer",
                                                         transition: "all 0.15s", fontFamily: "inherit",
                                                         opacity: isFull ? 0.5 : 1,
@@ -1499,12 +1578,12 @@ export default function BookingWizard({
                                             <div style={{ fontSize: 18, color: "var(--hero-muted, #94A3B8)", textDecoration: "line-through", position: "relative", zIndex: 1 }}>
                                                 ${displaySameDayTotal(roundTo5(tierData.min + totalAdj))} – ${displaySameDayTotal(roundTo5(tierData.max + totalAdj))}
                                             </div>
-                                            <div style={{ fontFamily: "var(--heading-font)", fontSize: 44, fontWeight: 800, color: "#10B981", letterSpacing: "-0.03em", position: "relative", zIndex: 1 }}>
+                                            <div style={{ fontFamily: "var(--heading-font)", fontSize: "clamp(28px, 8vw, 44px)", fontWeight: 800, color: "#10B981", letterSpacing: "-0.03em", position: "relative", zIndex: 1 }}>
                                                 ${discountedPriceText(displaySameDayTotal(roundTo5(tierData.min + totalAdj)))} – ${discountedPriceText(displaySameDayTotal(roundTo5(tierData.max + totalAdj)))}
                                             </div>
                                         </>
                                     ) : (
-                                        <div style={{ fontFamily: "var(--heading-font)", fontSize: tierData ? 44 : 28, fontWeight: 800, color: "var(--hero-text)", letterSpacing: "-0.03em", position: "relative", zIndex: 1 }}>
+                                        <div style={{ fontFamily: "var(--heading-font)", fontSize: tierData ? "clamp(28px, 8vw, 44px)" : 28, fontWeight: 800, color: "var(--hero-text)", letterSpacing: "-0.03em", position: "relative", zIndex: 1 }}>
                                             {tierData
                                                 ? `$${displaySameDayTotal(roundTo5(tierData.min + totalAdj))} – $${displaySameDayTotal(roundTo5(tierData.max + totalAdj))}`
                                                 : "Quote confirmed on site"}
@@ -1547,12 +1626,12 @@ export default function BookingWizard({
                                                         <div style={{ fontSize: serviceType === "dumpster" ? 18 : 16, color: serviceType === "dumpster" ? "var(--hero-muted, #94A3B8)" : "#92400E", textDecoration: "line-through" }}>
                                                             {containerSizes.find(c => c.id === containerSize)?.label || ""} — {rentalMoney(dBefore)}{dPossibleBefore != null && dPossibleBefore > dBefore ? ` – ${rentalMoney(dPossibleBefore)}` : ""}
                                                         </div>
-                                                        <div style={{ fontFamily: "var(--heading-font)", fontSize: serviceType === "dumpster" ? 44 : 28, fontWeight: 800, color: "#10B981" }}>
+                                                        <div style={{ fontFamily: "var(--heading-font)", fontSize: serviceType === "dumpster" ? "clamp(24px, 7vw, 44px)" : "clamp(22px, 6vw, 28px)", fontWeight: 800, color: "#10B981" }}>
                                                             {containerSizes.find(c => c.id === containerSize)?.label || ""} — {rentalMoney(dSubtotal)}{dPossibleSubtotal != null && dPossibleSubtotal > dSubtotal ? ` – ${rentalMoney(dPossibleSubtotal)}` : ""}
                                                         </div>
                                                     </>
                                                 ) : (
-                                                    <div style={{ fontFamily: "var(--heading-font)", fontSize: serviceType === "dumpster" ? 44 : 28, fontWeight: 800, color: serviceType === "dumpster" ? "var(--hero-text)" : "#92400E" }}>
+                                                    <div style={{ fontFamily: "var(--heading-font)", fontSize: serviceType === "dumpster" ? "clamp(24px, 7vw, 44px)" : "clamp(22px, 6vw, 28px)", fontWeight: 800, color: serviceType === "dumpster" ? "var(--hero-text)" : "#92400E" }}>
                                                         {containerSizes.find(c => c.id === containerSize)?.label || ""} — {rentalMoney(dBefore)}{dPossibleBefore != null && dPossibleBefore > dBefore ? ` – ${rentalMoney(dPossibleBefore)}` : ""}
                                                     </div>
                                                 )}
@@ -1587,17 +1666,17 @@ export default function BookingWizard({
                                             <input
                                                 type="text" placeholder="Enter code" value={promoInputValue}
                                                 onChange={(e) => setPromoInputValue(e.target.value.toUpperCase())}
-                                                style={{ flex: 1, padding: "8px 12px", borderRadius: 8, border: "1px solid var(--border, #E2E8F0)", fontSize: 14, fontFamily: "inherit", textTransform: "uppercase", letterSpacing: "0.05em" }}
+                                                style={{ flex: 1, minWidth: 0, minHeight: 44, padding: "8px 12px", borderRadius: 8, border: "1px solid var(--border, #E2E8F0)", fontSize: 16, fontFamily: "inherit", textTransform: "uppercase", letterSpacing: "0.05em" }}
                                                 onKeyDown={(e) => { if (e.key === "Enter" && promoInputValue.trim()) { setPromoCode(promoInputValue.trim()); } }}
                                             />
                                             <button
                                                 onClick={() => { if (promoInputValue.trim()) setPromoCode(promoInputValue.trim()); }}
                                                 disabled={!promoInputValue.trim() || promoValidating}
-                                                style={{ padding: "8px 16px", borderRadius: 8, border: "none", background: "var(--brand)", color: "#fff", fontSize: 13, fontWeight: 600, cursor: promoInputValue.trim() ? "pointer" : "default", opacity: promoInputValue.trim() ? 1 : 0.5, fontFamily: "inherit" }}
+                                                style={{ minHeight: 44, padding: "8px 16px", borderRadius: 8, border: "none", background: "var(--brand)", color: "#fff", fontSize: 14, fontWeight: 600, cursor: promoInputValue.trim() ? "pointer" : "default", opacity: promoInputValue.trim() ? 1 : 0.5, fontFamily: "inherit" }}
                                             >
                                                 {promoValidating ? "..." : "Apply"}
                                             </button>
-                                            <button onClick={() => { setPromoInputOpen(false); setPromoInputValue(""); }} style={{ background: "none", border: "none", color: "var(--muted)", fontSize: 18, cursor: "pointer", padding: "0 4px" }}>×</button>
+                                            <button onClick={() => { setPromoInputOpen(false); setPromoInputValue(""); }} aria-label="Close promo code input" style={{ minHeight: 44, minWidth: 36, background: "none", border: "none", color: "var(--muted)", fontSize: 20, cursor: "pointer", padding: "0 4px" }}>×</button>
                                         </div>
                                     )}
                                 </div>
@@ -1630,9 +1709,9 @@ export default function BookingWizard({
                                         { label: "Time", value: dynamicSlots?.find(s => `${s.start}-${s.end}` === selectedTime)?.label || formatSlotTime(selectedTime) || "—" },
                                     );
                                     return rows.map((row, i) => (
-                                        <div key={i} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "14px 0", borderBottom: i < rows.length - 1 ? "1px solid var(--border, #F1F5F9)" : "none" }}>
-                                            <span style={{ fontSize: 14, color: "var(--muted)", fontWeight: 500 }}>{row.label}</span>
-                                            <span style={{ fontSize: 14, color: "var(--foreground)", fontWeight: 600, textAlign: "right", maxWidth: "60%" }}>{row.value}</span>
+                                        <div key={i} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12, padding: "14px 0", borderBottom: i < rows.length - 1 ? "1px solid var(--border, #F1F5F9)" : "none" }}>
+                                            <span style={{ fontSize: 14, color: "var(--muted)", fontWeight: 500, flexShrink: 0 }}>{row.label}</span>
+                                            <span style={{ fontSize: 14, color: "var(--foreground)", fontWeight: 600, textAlign: "right", maxWidth: "65%", wordBreak: "break-word" }}>{row.value}</span>
                                         </div>
                                     ));
                                 })()}
@@ -1740,7 +1819,7 @@ export default function BookingWizard({
 
                         <button onClick={handleSubmit} disabled={submitting || !termsAccepted || (hasStripe && (paymentPreference === null || (serviceType === "junk" && paymentPreference === "card" && !cardComplete)))}
                             style={{
-                                width: "100%", marginTop: 24, padding: 18, borderRadius: "var(--btn-radius)", border: "none",
+                                width: "100%", marginTop: 24, padding: 16, minHeight: 52, borderRadius: "var(--btn-radius)", border: "none",
                                 background: !submitting ? "linear-gradient(135deg, var(--brand), var(--brand-dark))" : "#E2E8F0",
                                 color: !submitting ? "#fff" : "#94A3B8",
                                 fontSize: 17, fontWeight: 700, cursor: !submitting ? "pointer" : "not-allowed",
@@ -1758,14 +1837,13 @@ export default function BookingWizard({
 
             {/* ── Footer Nav (all steps except contact and quote) ────────────── */}
             {currentPhase !== "contact" && currentPhase !== "quote" && (
-                <div style={{ position: "fixed", bottom: 0, left: 0, right: 0, background: "var(--card)", borderTop: "1px solid var(--border, #E2E8F0)", padding: "16px 24px", display: "flex", justifyContent: "space-between", alignItems: "center", zIndex: 50 }}>
-                    <button onClick={goBack} style={{ border: "none", background: "none", fontSize: 15, color: "var(--muted)", fontWeight: 600, cursor: "pointer", display: "flex", alignItems: "center", gap: 6, fontFamily: "inherit" }}>
+                <div className="syj-footer-nav">
+                    <button onClick={goBack} className="syj-nav-back">
                         <ChevronLeft size={18} /> Back
                     </button>
-                    <button onClick={goNext} disabled={!canProceed()}
+                    <button onClick={handleContinue} disabled={!canProceed()} className="syj-nav-continue"
                         style={{
-                            padding: "14px 44px", borderRadius: "var(--btn-radius)", border: "none", fontSize: 15, fontWeight: 700, cursor: canProceed() ? "pointer" : "not-allowed",
-                            fontFamily: "inherit", transition: "all 0.2s",
+                            cursor: canProceed() ? "pointer" : "not-allowed",
                             background: canProceed() ? "var(--brand)" : "#E2E8F0",
                             color: canProceed() ? "#fff" : "#94A3B8",
                             boxShadow: canProceed() ? "0 4px 16px rgba(249,115,22,0.3)" : "none",

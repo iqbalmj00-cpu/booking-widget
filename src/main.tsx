@@ -15,6 +15,7 @@ import { createRoot } from "react-dom/client";
 import Widget from "./components/Widget";
 import WidgetErrorBoundary from "./components/WidgetErrorBoundary";
 import { normalizeBusinessHours, type WidgetConfig } from "./lib/config";
+import { resolveAttribution, resolveBookingSourceFromValues, type BookingAttribution } from "./lib/attribution";
 import "./styles/widget.css";
 
 /** Deterministic controlled-build identity injected by vite.config.ts. */
@@ -35,12 +36,12 @@ function cleanOptional(value: string | null | undefined): string | undefined {
     return clean || undefined;
 }
 
-function resolveBookingSource(el: HTMLElement): string {
-    const explicitSource = cleanOptional(el.dataset.bookingSource) || cleanOptional(el.dataset.source);
-    if (explicitSource) return explicitSource;
-
-    const params = new URLSearchParams(window.location.search);
-    return params.get("utm_source") === "phone_agent" ? "phone_agent_sms" : "WIDGET";
+function resolveBookingSource(el: HTMLElement, persistedAttribution: BookingAttribution | null): string {
+    return resolveBookingSourceFromValues({
+        explicitSource: cleanOptional(el.dataset.bookingSource) || cleanOptional(el.dataset.source),
+        search: window.location.search,
+        persistedAttribution,
+    });
 }
 
 function resolveInitialPromo(el: HTMLElement): string | undefined {
@@ -77,12 +78,15 @@ async function boot() {
     const siteToken = cleanOptional(el.dataset.siteToken) || cleanOptional(el.dataset.token);
     const apiUrl = cleanOptional(el.dataset.apiUrl) || currentScriptOrigin();
     const initialPromo = resolveInitialPromo(el);
-    const bookingSource = resolveBookingSource(el);
+    const standalone = el.dataset.standalone === "true";
 
     if (!siteToken || !apiUrl) {
         console.error("[SYJ Widget] Missing data-site-token or data-api-url attributes.");
         return;
     }
+
+    const attribution = resolveAttribution(siteToken);
+    const bookingSource = resolveBookingSource(el, attribution);
 
     // 2. Fetch runtime configuration from the widget API proxy
     try {
@@ -132,7 +136,13 @@ async function boot() {
         const root = createRoot(el);
         root.render(
             <WidgetErrorBoundary phoneNumber={config.phoneNumber} companyName={config.companyName}>
-                <Widget config={config} initialPromo={initialPromo} bookingSource={bookingSource} />
+                <Widget
+                    config={config}
+                    initialPromo={initialPromo}
+                    bookingSource={bookingSource}
+                    attribution={attribution}
+                    standalone={standalone}
+                />
             </WidgetErrorBoundary>,
         );
 

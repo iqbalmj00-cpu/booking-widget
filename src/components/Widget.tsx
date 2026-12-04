@@ -7,11 +7,18 @@ import { parseBookingConfirmation, type BookingConfirmation } from "../lib/booki
 import { restoreIntent, saveIntent, refreshRentalApproval, type ServiceLeg } from "../lib/bookingIntent";
 import { widgetApi } from "../lib/api";
 import type { RentalPaymentCommand, RentalPaymentRecovery } from "../lib/bookingRentalPayment";
+import type { BookingAttribution } from "../lib/attribution";
 import RentalBasePaymentPanel from "./booking/RentalBasePaymentPanel";
 
-type WidgetProps = { config: WidgetConfig; initialPromo?: string; bookingSource?: string };
+type WidgetProps = {
+    config: WidgetConfig;
+    initialPromo?: string;
+    bookingSource?: string;
+    attribution?: BookingAttribution | null;
+    standalone?: boolean;
+};
 
-export default function Widget({ config, initialPromo, bookingSource }: WidgetProps) {
+export default function Widget({ config, initialPromo, bookingSource, attribution, standalone = false }: WidgetProps) {
     const storageKey = `syjBookingWizard:${config.siteToken}`;
     const [completed, setCompleted] = useState<BookingConfirmation | null>(null);
     const [storageError, setStorageError] = useState("");
@@ -64,5 +71,16 @@ export default function Widget({ config, initialPromo, bookingSource }: WidgetPr
             <details style={{ marginTop: 16 }}><summary>Start a separate booking</summary><p>This creates an additional booking. It does not change or cancel the saved request.</p><button type="button" onClick={freshBooking} style={{ minHeight: 44 }}>Start new booking</button></details>
         </div>;
     }
-    return <ConfigProvider config={config}><BookingWizard key={storageKey} onComplete={finish} initialPromo={initialPromo} bookingSource={bookingSource} /></ConfigProvider>;
+    return (
+        <ConfigProvider config={config}>
+            <BookingWizard
+                key={storageKey}
+                onComplete={finish}
+                initialPromo={initialPromo}
+                bookingSource={bookingSource}
+                attribution={attribution}
+                standalone={standalone}
+            />
+        </ConfigProvider>
+    );
 }
