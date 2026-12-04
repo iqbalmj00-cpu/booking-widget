@@ -25,6 +25,12 @@ export default function Widget({ config, initialPromo, bookingSource, attributio
     useEffect(() => {
         try { setCompleted(parseBookingConfirmation(sessionStorage.getItem(`${storageKey}:receipt`))); } catch { setCompleted(null); }
     }, [storageKey]);
+    useEffect(() => {
+        if (!standalone || !completed || typeof window === "undefined" || typeof window.scrollTo !== "function") return;
+        const prefersReduced = typeof window.matchMedia === "function"
+            && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+        window.scrollTo({ top: 0, behavior: prefersReduced ? "instant" : "smooth" });
+    }, [standalone, completed]);
     const finish = (data: BookingCompleteData) => setCompleted(data);
     const sendRentalPayment = useCallback((command: RentalPaymentCommand) => widgetApi.rentalPaymentCommand(command, config), [config]);
     const saveRentalPayment = (next: RentalPaymentRecovery) => {
@@ -58,7 +64,7 @@ export default function Widget({ config, initialPromo, bookingSource, attributio
     };
     if (completed) {
         const services: ServiceLeg[] = completed.serviceType === "both" ? ["junk", "dumpster"] : completed.serviceType === "dumpster" ? ["dumpster"] : ["junk"];
-        return <div style={{ maxWidth: 640, margin: "32px auto", padding: 20 }}>
+        return <div style={{ maxWidth: 640, margin: standalone ? "0 auto" : "32px auto", padding: standalone ? "24px 20px 32px" : 20 }}>
             <h1 style={{ fontSize: 28, marginBottom: 16 }}>Your booking receipt</h1>
             <p style={{ marginBottom: 20 }}>Thank you{completed.name ? `, ${completed.name}` : ""}. These are the saved responses for each service.</p>
             <BookingReceipt outcomes={completed.outcomes || {}} services={services} requestedDate={completed.date} requestedTime={completed.time} phone={config.phoneNumber} cardIssue={completed.cardIssue} rentalPayment={completed.rentalPayment} />
