@@ -307,7 +307,15 @@ async function main(mainOptions = {}) {
 
         // Optional unticked SMS consent + google_maps attribution + canonical consentUrl + GA4 events.
         const attr={utm_source:'google',utm_medium:'organic',utm_campaign:'gbp_schedule',utm_content:'schedule_button',landing_path:'/book/acme'};
-        const unticked=wizardFixture({...defaultSaved,step:0,leadCaptured:false,leadId:null},{origin:'https://www.scaleyourjunk.com',pathname:'/book/acme',props:{bookingSource:'google_maps',attribution:attr,standalone:true}});
+        const legalUrls={termsUrl:'https://www.scaleyourjunk.com/terms',privacyUrl:'https://www.scaleyourjunk.com/privacy'};
+
+        // Without host Terms + Privacy URLs, SMS consent checkbox is not offered (PR #4 A2P guard).
+        const noLegal=wizardFixture({...defaultSaved,step:0,leadCaptured:false,leadId:null},{origin:'https://www.scaleyourjunk.com',pathname:'/book/acme',props:{bookingSource:'google_maps',attribution:attr,standalone:true}});
+        await noLegal.h.flush();
+        assert.equal(nodes(noLegal.h.tree).find(n=>n.type==='input'&&n.props.id?.endsWith('-sms-consent')),undefined);
+        noLegal.h.unmount();
+
+        const unticked=wizardFixture({...defaultSaved,step:0,leadCaptured:false,leadId:null},{config:legalUrls,origin:'https://www.scaleyourjunk.com',pathname:'/book/acme',props:{bookingSource:'google_maps',attribution:attr,standalone:true}});
         await unticked.h.flush();
         assert.equal(unticked.calls.filter(c=>c.event==='booking_started').length,1);
         button(unticked.h.tree,'Get My Free Quote').props.onClick();await unticked.h.flush();
@@ -318,7 +326,7 @@ async function main(mainOptions = {}) {
         assert.equal(unticked.calls.filter(c=>c.event==='lead_captured').length,1);
         unticked.h.unmount();
 
-        const ticked=wizardFixture({...defaultSaved,step:0,leadCaptured:false,leadId:null},{origin:'https://www.scaleyourjunk.com',pathname:'/book/acme',props:{bookingSource:'google_maps',attribution:attr,standalone:true}});
+        const ticked=wizardFixture({...defaultSaved,step:0,leadCaptured:false,leadId:null},{config:legalUrls,origin:'https://www.scaleyourjunk.com',pathname:'/book/acme',props:{bookingSource:'google_maps',attribution:attr,standalone:true}});
         await ticked.h.flush();
         const smsBox=nodes(ticked.h.tree).find(n=>n.type==='input'&&n.props.id?.endsWith('-sms-consent'));
         assert.ok(smsBox);assert.equal(smsBox.props.checked,false);
@@ -330,7 +338,7 @@ async function main(mainOptions = {}) {
         assert.equal(tickedCapture.consentUrl,'https://www.scaleyourjunk.com/book/acme');
         ticked.h.unmount();
 
-        const completedFlow=wizardFixture({...defaultSaved,step:6,smsOptIn:true},{origin:'https://www.scaleyourjunk.com',pathname:'/book/acme',props:{bookingSource:'google_maps',attribution:attr,standalone:true}});
+        const completedFlow=wizardFixture({...defaultSaved,step:6,smsOptIn:true},{config:legalUrls,origin:'https://www.scaleyourjunk.com',pathname:'/book/acme',props:{bookingSource:'google_maps',attribution:attr,standalone:true}});
         await completedFlow.h.flush();
         button(completedFlow.h.tree,'Confirm & Book').props.onClick();await completedFlow.h.flush();
         const submitPost=completedFlow.calls.find(c=>c.body?.type==='booking')?.body;
