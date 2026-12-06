@@ -611,8 +611,11 @@ export default function BookingWizard({
     const serviceAddress = composeAddress(contact.address, contact.addressUnit);
 
     /* ── SMS consent text (the checkbox label, sent only when it is ticked) ── */
+    // The host site supplies the Terms and Privacy pages. Without both there is
+    // nothing to link the consent to, so the widget does not ask for it.
+    const smsConsentOffered = !!(config.termsUrl && config.privacyUrl);
     const SMS_CONSENT_LABEL = smsConsentText(config.companyName);
-    const consentText = smsOptIn ? SMS_CONSENT_LABEL : null;
+    const consentText = smsConsentOffered && smsOptIn ? SMS_CONSENT_LABEL : null;
     const consentUrl = canonicalConsentUrl(
         typeof window !== "undefined" ? window.location?.origin : undefined,
         typeof window !== "undefined" ? window.location?.pathname : undefined,
@@ -794,7 +797,7 @@ export default function BookingWizard({
                     name: contact.name, phone: contact.phone, email: contact.email, address: serviceAddress,
                     description, requestedDate: selectedDate ? calendarDate(selectedDate) : undefined,
                     value: isOnSiteEstimate ? undefined : (minPrice || undefined), notes: contact.notes || "",
-                    smsOptIn,
+                    smsOptIn: !!consentText,
                     ...(consentText ? { consentText, ...(consentUrl ? { consentUrl } : {}) } : {}),
                     metadata: {
                         serviceType: "junk_removal",
@@ -850,7 +853,7 @@ export default function BookingWizard({
                     name: contact.name, phone: contact.phone, email: contact.email, address: serviceAddress,
                     description, requestedDate: selectedDate ? calendarDate(selectedDate) : undefined,
                     notes: contact.notes || "",
-                    smsOptIn,
+                    smsOptIn: !!consentText,
                     ...(consentText ? { consentText, ...(consentUrl ? { consentUrl } : {}) } : {}),
                     metadata: {
                         serviceType: "dumpster_rental",
@@ -1189,22 +1192,20 @@ export default function BookingWizard({
                         </div>
 
                         {/* SMS consent (optional — never part of canProceed) */}
-                        <div style={{ padding: "14px 16px", borderRadius: 12, border: `1px solid ${smsOptIn ? "var(--brand)" : "var(--border, #E2E8F0)"}`, background: "var(--card)", marginTop: 20 }}>
-                            <label style={{ display: "flex", alignItems: "flex-start", gap: 12, cursor: "pointer" }}>
-                                <input id={`${fieldId}-sms-consent`} type="checkbox" checked={smsOptIn} onChange={(e) => setSmsOptIn(e.target.checked)}
-                                    style={{ width: 20, height: 20, accentColor: "var(--brand)", flexShrink: 0, marginTop: 2 }} />
-                                <span style={{ fontSize: 13, color: "var(--foreground)", lineHeight: 1.5 }}>
-                                    {SMS_CONSENT_LABEL}
-                                </span>
-                            </label>
-                            {(config.termsUrl || config.privacyUrl) && (
+                        {smsConsentOffered && (
+                            <div style={{ padding: "14px 16px", borderRadius: 12, border: `1px solid ${smsOptIn ? "var(--brand)" : "var(--border, #E2E8F0)"}`, background: "var(--card)", marginTop: 20 }}>
+                                <label style={{ display: "flex", alignItems: "flex-start", gap: 12, cursor: "pointer" }}>
+                                    <input id={`${fieldId}-sms-consent`} type="checkbox" checked={smsOptIn} onChange={(e) => setSmsOptIn(e.target.checked)}
+                                        style={{ width: 20, height: 20, accentColor: "var(--brand)", flexShrink: 0, marginTop: 2 }} />
+                                    <span style={{ fontSize: 13, color: "var(--foreground)", lineHeight: 1.5 }}>
+                                        {SMS_CONSENT_LABEL}
+                                    </span>
+                                </label>
                                 <p style={{ fontSize: 13, lineHeight: 1.5, margin: "8px 0 0 32px" }}>
-                                    {config.termsUrl && <a href={config.termsUrl} target="_blank" rel="noopener noreferrer" style={{ color: "var(--brand)", fontWeight: 600 }}>Terms of Service</a>}
-                                    {config.termsUrl && config.privacyUrl && " · "}
-                                    {config.privacyUrl && <a href={config.privacyUrl} target="_blank" rel="noopener noreferrer" style={{ color: "var(--brand)", fontWeight: 600 }}>Privacy Policy</a>}
+                                    <a href={config.termsUrl} target="_blank" rel="noopener noreferrer" style={{ color: "var(--brand)", fontWeight: 600 }}>Terms of Service</a> · <a href={config.privacyUrl} target="_blank" rel="noopener noreferrer" style={{ color: "var(--brand)", fontWeight: 600 }}>Privacy Policy</a>
                                 </p>
-                            )}
-                        </div>
+                            </div>
+                        )}
 
                         {error && (
                             <div style={{ marginTop: 16, padding: "12px 18px", borderRadius: 12, background: "#FEF2F2", border: "1px solid #FECACA", fontSize: 14, color: "#DC2626" }}>
